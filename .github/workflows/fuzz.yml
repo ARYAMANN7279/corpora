@@ -1,3 +1,4 @@
+# Runs only on this fork branch. Not for upstream.
 name: Fuzz
 
 on:
