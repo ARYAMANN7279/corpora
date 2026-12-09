@@ -1,0 +1,94 @@
+name: Fuzz
+
+on:
+  push:
+    branches: [fuzz/grow-corpora]
+
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    outputs:
+      bitcoinfuzz-sha: ${{ steps.bitcoinfuzz-sha.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: bitcoinfuzz/bitcoinfuzz
+          ref: v2
+          path: bitcoinfuzz
+          submodules: recursive
+      - id: bitcoinfuzz-sha
+        run: echo "sha=$(git -C bitcoinfuzz rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y lowdown libsodium-dev libboost-all-dev autoconf automake libtool pkg-config
+      - uses: ./.github/actions/setup-boost-186
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          python -m pip install --upgrade pip
+          pip install mako
+      - name: Build modules
+        timeout-minutes: 60
+        working-directory: bitcoinfuzz
+        env:
+          CC: /usr/bin/clang
+          CXX: /usr/bin/clang++
+        run: |
+          CXXFLAGS="-DBITCOIN_CORE -DRUST_BITCOIN -DBTCD -DGOCOIN -DLIBWALLY_CORE -DLIBBITCOIN_SYSTEM -DLND -DLDK -DCLIGHTNING -DCUSTOM_MUTATOR_ONION" \
+          ONLY_MODULES=1 ./scripts/auto_build.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bitcoinfuzz-build
+          path: |
+            bitcoinfuzz/modules/
+            bitcoinfuzz/custommutator/
+            bitcoinfuzz/external/secp256k1/include/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+
+  fuzz:
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: bech32_convert_bits, cxxflags: "-DBITCOIN_CORE -DBTCD" }
+          - { target: bech32_roundtrip, cxxflags: "-DBITCOIN_CORE -DRUST_BITCOIN -DBTCD -DLIBWALLY_CORE" }
+          - { target: coinbase_bip34, cxxflags: "-DBITCOIN_CORE -DLIBBITCOIN_SYSTEM" }
+          - { target: merkle_root_compute, cxxflags: "-DBITCOIN_CORE -DRUST_BITCOIN -DBTCD -DGOCOIN" }
+          - { target: partial_merkle_tree, cxxflags: "-DBITCOIN_CORE -DRUST_BITCOIN" }
+          - { target: sighash_compute, cxxflags: "-DBITCOIN_CORE -DRUST_BITCOIN -DBTCD -DGOCOIN" }
+          - { target: decode_onion, cxxflags: "-DCLIGHTNING -DLND -DLDK -DCUSTOM_MUTATOR_ONION" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: corpus/${{ matrix.target }}
+          path: seeds
+      - uses: ./.github/actions/setup-test-env
+        with:
+          bitcoinfuzz-ref: ${{ needs.build.outputs.bitcoinfuzz-sha }}
+      - name: Fuzz and minimise
+        env:
+          TARGET: ${{ matrix.target }}
+          TARGET_CXXFLAGS: ${{ matrix.cxxflags }}
+        run: ./.github/scripts/grow.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: grown-${{ matrix.target }}
+          path: result/
+          retention-days: 14
